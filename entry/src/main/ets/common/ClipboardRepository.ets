@@ -1,4 +1,4 @@
-import { Context } from '@kit.AbilityKit';
+import { Context, bundleManager } from '@kit.AbilityKit';
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { dataShare, distributedKVStore, preferences } from '@kit.ArkData';
 import { fileIo } from '@kit.CoreFileKit';
@@ -13,6 +13,9 @@ const SHARED_CACHE_FILE_NAME: string = 'cross_device_clipboard_cache.json';
 const SHARED_CACHE_PREFERENCES_NAME: string = 'cross_device_clipboard_cache';
 const SHARED_CACHE_PREFERENCES_KEY: string = 'cache';
 const SHARED_CACHE_PROXY_URI: string = 'datashareproxy://com.example.crossdeviceime/cross_device_clipboard_cache';
+const SHARED_CACHE_PROXY_CHUNK_PREFIX: string = `${SHARED_CACHE_PROXY_URI}/chunk_`;
+const SHARED_CACHE_PROXY_LEGACY_CHUNK_PREFIX: string = `${SHARED_CACHE_PROXY_URI}_chunk_`;
+const SHARED_CACHE_PROXY_CHUNK_SIZE: number = 1024;
 
 export interface ClipboardItem {
   id: string;
@@ -49,6 +52,14 @@ interface StoredDeviceMeta {
   updatedAt: number;
 }
 
+interface BundleSignatureInfo {
+  appIdentifier?: string;
+}
+
+interface BundleIdentifierInfo {
+  signatureInfo?: BundleSignatureInfo;
+}
+
 interface CachedDeviceHistory {
   networkId: string;
   items: Array<ClipboardItem>;
@@ -59,6 +70,12 @@ interface ClipboardCache {
   localHistory: Array<ClipboardItem>;
   deviceHistories: Array<CachedDeviceHistory>;
   updatedAt: number;
+}
+
+interface SharedCacheProxyManifest {
+  version: number;
+  updatedAt: number;
+  chunkCount: number;
 }
 
 interface DeviceStateChangeEvent {
@@ -93,7 +110,10 @@ class ClipboardRepositoryImpl {
   private initializedSuccessfully: boolean = false;
   private sequence: number = 0;
   private primaryProcess: boolean = false;
+  private appIdentifier: string = '';
   private devicesRefreshQueue: Promise<void> = Promise.resolve();
+  private cacheRefreshQueue: Promise<void> = Promise.resolve();
+  private pasteboardWriteQueue: Promise<boolean> = Promise.resolve(true);
 
   private dispatchRemoteUpdate: () => void = (): void => {
     void this.readLatest(true);
@@ -107,6 +127,9 @@ class ClipboardRepositoryImpl {
   private dispatchDataChange: (notification: distributedKVStore.ChangeNotification) => void =
     (_notification: distributedKVStore.ChangeNotification): void => {
       void this.refreshDevices();
+      if (this.primaryProcess) {
+        void this.refreshSharedCache();
+      }
       this.notifyListeners();
     };
 
@@ -186,7 +209,15 @@ class ClipboardRepositoryImpl {
     }
   }
 
-  public async writeText(text: string): Promise<boolean> {
+  public writeText(text: string): Promise<boolean> {
+    this.pasteboardWriteQueue = this.pasteboardWriteQueue.then(
+      (): Promise<boolean> => this.writeTextNow(text),
+      (): Promise<boolean> => this.writeTextNow(text)
+    );
+    return this.pasteboardWriteQueue;
+  }
+
+  private async writeTextNow(text: string): Promise<boolean> {
     if (text.trim().length === 0) {
       this.lastError = '请输入要同步的文本';
       return false;
@@ -274,31 +305,32 @@ class ClipboardRepositoryImpl {
   public async getDeviceHistory(networkId: string): Promise<Array<ClipboardItem>> {
     try {
       await this.ensureReady();
+      let cachedItems: Array<ClipboardItem> = [];
       if (!this.primaryProcess) {
         await this.loadSharedCache();
         const cached: CachedDeviceHistory | undefined = this.sharedCache?.deviceHistories.find(
           (history: CachedDeviceHistory): boolean => history.networkId === networkId
         );
-        if (cached && cached.items.length > 0) {
-          this.lastError = '';
-          return cached.items.slice();
+        if (cached) {
+          cachedItems = cached.items.slice();
         }
       }
       if (!this.kvStore) {
         if (!this.primaryProcess) {
-          await this.loadSharedCache();
-          const cached: CachedDeviceHistory | undefined = this.sharedCache?.deviceHistories.find(
-            (history: CachedDeviceHistory): boolean => history.networkId === networkId
-          );
-          return cached ? cached.items.slice() : [];
+          return cachedItems;
         }
         return [];
       }
       await this.syncDevices([networkId], distributedKVStore.SyncMode.PUSH_PULL);
-      let entries: Array<distributedKVStore.Entry> = await this.kvStore.getEntries(networkId, HISTORY_KEY_PREFIX);
-      if (entries.length === 0) {
-        await this.waitForSync(800);
+      let entries: Array<distributedKVStore.Entry> = [];
+      for (let attempt: number = 0; attempt < 3; attempt++) {
+        if (attempt > 0) {
+          await this.waitForSync(400);
+        }
         entries = await this.kvStore.getEntries(networkId, HISTORY_KEY_PREFIX);
+        if (entries.length > 0 && attempt > 0) {
+          break;
+        }
       }
       const device: ClipboardDevice | undefined = this.devices.find((item: ClipboardDevice): boolean => {
         return item.networkId === networkId;
@@ -401,6 +433,15 @@ class ClipboardRepositoryImpl {
         kvStoreType: distributedKVStore.KVStoreType.DEVICE_COLLABORATION,
         securityLevel: distributedKVStore.SecurityLevel.S2
       });
+      try {
+        const bundleInfo: BundleIdentifierInfo = await bundleManager.getBundleInfoForSelf(
+          bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION |
+          bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_SIGNATURE_INFO
+        ) as BundleIdentifierInfo;
+        this.appIdentifier = bundleInfo.signatureInfo?.appIdentifier || '';
+      } catch (error) {
+        console.info(`Application identifier unavailable: ${JSON.stringify(error)}`);
+      }
 
       if (!this.dataListenerRegistered) {
         this.kvStore.on('dataChange', distributedKVStore.SubscribeType.SUBSCRIBE_TYPE_ALL, this.dispatchDataChange);
@@ -507,8 +548,42 @@ class ClipboardRepositoryImpl {
       );
       const proxyValue = results.length > 0 ? results[0].value : undefined;
       if (typeof proxyValue === 'string' && proxyValue.length > 0) {
-        this.sharedCache = JSON.parse(proxyValue) as ClipboardCache;
-        return true;
+        const manifest = JSON.parse(proxyValue) as SharedCacheProxyManifest;
+        if (manifest.chunkCount > 0) {
+          const chunkPrefix: string = manifest.version === 2
+            ? `${SHARED_CACHE_PROXY_LEGACY_CHUNK_PREFIX}${manifest.updatedAt}_`
+            : SHARED_CACHE_PROXY_CHUNK_PREFIX;
+          const chunkUris: Array<string> = [];
+          for (let index: number = 0; index < manifest.chunkCount; index++) {
+            chunkUris.push(`${chunkPrefix}${index}`);
+          }
+          const chunkResults: Array<dataShare.DataProxyGetResult> = await proxy.get(
+            chunkUris,
+            { type: dataShare.DataProxyType.SHARED_CONFIG }
+          );
+          let serializedCache: string = '';
+          for (let index: number = 0; index < chunkUris.length; index++) {
+            const chunkByUri: dataShare.DataProxyGetResult | undefined = chunkResults.find(
+              (item: dataShare.DataProxyGetResult): boolean => item.uri === chunkUris[index]
+            );
+            const chunk: dataShare.DataProxyGetResult | undefined = chunkByUri ?? chunkResults[index];
+            if (chunk?.result === dataShare.DataProxyErrorCode.SUCCESS && typeof chunk.value === 'string') {
+              serializedCache += chunk.value;
+            }
+          }
+          if (serializedCache.length > 0) {
+            const cache: ClipboardCache = JSON.parse(serializedCache) as ClipboardCache;
+            if (cache.devices && cache.deviceHistories) {
+              this.sharedCache = cache;
+              return true;
+            }
+          }
+        }
+        const cache = JSON.parse(proxyValue) as ClipboardCache;
+        if (cache.devices && cache.deviceHistories) {
+          this.sharedCache = cache;
+          return true;
+        }
       }
     } catch (error) {
       console.info(`Shared clipboard data proxy read failed: ${JSON.stringify(error)}`);
@@ -535,7 +610,51 @@ class ClipboardRepositoryImpl {
     return this.sharedDataProxy;
   }
 
-  private async refreshSharedCache(overrideNetworkId: string = '', overrideItems: Array<ClipboardItem> = []): Promise<void> {
+  private async clearLegacyProxyCache(proxy: dataShare.DataProxyHandle): Promise<void> {
+    try {
+      const manifestResults: Array<dataShare.DataProxyGetResult> = await proxy.get(
+        [SHARED_CACHE_PROXY_URI],
+        { type: dataShare.DataProxyType.SHARED_CONFIG }
+      );
+      const manifestValue = manifestResults.length > 0 ? manifestResults[0].value : undefined;
+      if (manifestResults.length === 0 || manifestResults[0].result !== dataShare.DataProxyErrorCode.SUCCESS ||
+        typeof manifestValue !== 'string' || manifestValue.length === 0) {
+        return;
+      }
+      const manifest: SharedCacheProxyManifest = JSON.parse(manifestValue) as SharedCacheProxyManifest;
+      if (manifest.version !== 2 || manifest.chunkCount <= 0) {
+        return;
+      }
+      try {
+        await proxy.deleteMyPublishedData(
+          { type: dataShare.DataProxyType.SHARED_CONFIG }
+        );
+        return;
+      } catch (error) {
+        const legacyUris: Array<string> = [];
+        for (let index: number = 0; index < manifest.chunkCount; index++) {
+          legacyUris.push(`${SHARED_CACHE_PROXY_LEGACY_CHUNK_PREFIX}${manifest.updatedAt}_${index}`);
+        }
+        await proxy.delete(
+          legacyUris,
+          { type: dataShare.DataProxyType.SHARED_CONFIG }
+        );
+      }
+    } catch (error) {
+      console.info(`Legacy shared clipboard data proxy cleanup failed: ${JSON.stringify(error)}`);
+    }
+  }
+
+  private refreshSharedCache(overrideNetworkId: string = '', overrideItems: Array<ClipboardItem> = []): Promise<void> {
+    if (!this.primaryProcess || this.sharedCachePath.length === 0 || !this.kvStore || !this.localDevice) {
+      return Promise.resolve();
+    }
+    const refreshTask = (): Promise<void> => this.refreshSharedCacheNow(overrideNetworkId, overrideItems);
+    this.cacheRefreshQueue = this.cacheRefreshQueue.then(refreshTask, refreshTask);
+    return this.cacheRefreshQueue;
+  }
+
+  private async refreshSharedCacheNow(overrideNetworkId: string = '', overrideItems: Array<ClipboardItem> = []): Promise<void> {
     if (!this.primaryProcess || this.sharedCachePath.length === 0 || !this.kvStore || !this.localDevice) {
       return;
     }
@@ -570,13 +689,18 @@ class ClipboardRepositoryImpl {
       cacheStage = 'remote history';
       for (const device of remoteDevices) {
         try {
-          let entries: Array<distributedKVStore.Entry> = await this.kvStore.getEntries(
-            device.networkId,
-            HISTORY_KEY_PREFIX
-          );
-          if (entries.length === 0) {
-            await this.waitForSync(800);
-            entries = await this.kvStore.getEntries(device.networkId, HISTORY_KEY_PREFIX);
+          let entries: Array<distributedKVStore.Entry> = [];
+          for (let attempt: number = 0; attempt < 4; attempt++) {
+            if (attempt > 0) {
+              await this.waitForSync(500);
+            }
+            const currentEntries: Array<distributedKVStore.Entry> = await this.kvStore.getEntries(
+              device.networkId,
+              HISTORY_KEY_PREFIX
+            );
+            if (currentEntries.length >= entries.length) {
+              entries = currentEntries;
+            }
           }
           const parsedItems: Array<ClipboardItem> = this.parseEntries(entries, true, device);
           const previousHistory: CachedDeviceHistory | undefined = this.sharedCache?.deviceHistories.find(
@@ -632,10 +756,46 @@ class ClipboardRepositoryImpl {
       }
       try {
         const proxy: dataShare.DataProxyHandle = await this.getSharedDataProxy();
-        await proxy.publish(
-          [{ uri: SHARED_CACHE_PROXY_URI, value: serializedCache }],
-          { type: dataShare.DataProxyType.SHARED_CONFIG }
-        );
+        if (this.appIdentifier.length > 0) {
+          await this.clearLegacyProxyCache(proxy);
+          const manifest: SharedCacheProxyManifest = {
+            version: 3,
+            updatedAt: cache.updatedAt,
+            chunkCount: Math.ceil(serializedCache.length / SHARED_CACHE_PROXY_CHUNK_SIZE)
+          };
+          const proxyEntries: Array<dataShare.ProxyData> = [];
+          for (let index: number = 0; index < manifest.chunkCount; index++) {
+            const start: number = index * SHARED_CACHE_PROXY_CHUNK_SIZE;
+            proxyEntries.push({
+              uri: `${SHARED_CACHE_PROXY_CHUNK_PREFIX}${index}`,
+              value: serializedCache.slice(start, start + SHARED_CACHE_PROXY_CHUNK_SIZE),
+              allowList: [this.appIdentifier]
+            });
+          }
+          proxyEntries.push({
+            uri: SHARED_CACHE_PROXY_URI,
+            value: JSON.stringify(manifest),
+            allowList: [this.appIdentifier]
+          });
+          let chunksPublished: boolean = true;
+          for (let index: number = 0; index < proxyEntries.length - 1; index++) {
+            const chunkPublishResult = await proxy.publish(
+              [proxyEntries[index]],
+              { type: dataShare.DataProxyType.SHARED_CONFIG }
+            );
+            if (chunkPublishResult.length === 0 || chunkPublishResult[0].result !== dataShare.DataProxyErrorCode.SUCCESS) {
+              chunksPublished = false;
+              break;
+            }
+          }
+          if (!chunksPublished) {
+            return;
+          }
+          await proxy.publish(
+            [proxyEntries[proxyEntries.length - 1]],
+            { type: dataShare.DataProxyType.SHARED_CONFIG }
+          );
+        }
       } catch (error) {
         console.info(`Shared clipboard data proxy write failed: ${JSON.stringify(error)}`);
       }

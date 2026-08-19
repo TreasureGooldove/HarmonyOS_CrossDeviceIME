@@ -29,7 +29,6 @@ struct Index {
 
   aboutToAppear(): void {
     ClipboardRepository.subscribeRemoteUpdates(this.remoteUpdateListener);
-    void ClipboardRepository.refresh();
     void this.refreshClipboard(false);
   }
 
