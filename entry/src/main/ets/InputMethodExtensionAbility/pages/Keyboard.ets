@@ -314,7 +314,7 @@ struct Keyboard {
             .backgroundColor(KEYBOARD_KEY)
             .borderRadius(11)
             .onClick((): void => {
-              this.openDeviceClipboard(device);
+              void this.openDeviceClipboard(device);
             })
           }, (device: ClipboardDevice): string => device.networkId)
         }
@@ -441,23 +441,18 @@ struct Keyboard {
     void this.refreshAllClipboard();
   }
 
-  private openDeviceClipboard(device: ClipboardDevice): void {
+  private async openDeviceClipboard(device: ClipboardDevice): Promise<void> {
+    const items: Array<ClipboardItem> = await ClipboardRepository.getDeviceHistory(device.networkId);
     this.selectedDevice = device;
-    this.selectedDeviceItems = [];
+    this.selectedDeviceItems = items.slice();
     this.clipboardPage = 'device';
-    void this.loadDeviceClipboard(device.networkId);
+    if (items.length === 0 && ClipboardRepository.getLastError().length > 0) {
+      this.statusText = ClipboardRepository.getLastError();
+    }
   }
 
   private async loadLocalClipboard(): Promise<void> {
     this.localClipboardItems = await ClipboardRepository.getLocalHistory();
-  }
-
-  private async loadDeviceClipboard(networkId: string): Promise<void> {
-    const items: Array<ClipboardItem> = await ClipboardRepository.getDeviceHistory(networkId);
-    this.selectedDeviceItems = items.slice();
-    if (this.selectedDeviceItems.length === 0 && ClipboardRepository.getLastError().length > 0) {
-      this.statusText = ClipboardRepository.getLastError();
-    }
   }
 
   private navigateClipboardBack(): void {

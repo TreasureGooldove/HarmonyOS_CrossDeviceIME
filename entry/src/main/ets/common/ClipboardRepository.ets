@@ -85,11 +85,15 @@ class ClipboardRepositoryImpl {
   private sharedPreferences: preferences.Preferences | undefined;
   private sharedDataProxy: dataShare.DataProxyHandle | undefined;
   private localDevice: ClipboardDevice | undefined;
+  private syncQueue: Promise<void> = Promise.resolve();
+  private syncResolve: (() => void) | undefined;
+  private syncTimer: number | undefined;
   private pasteboardListenersRegistered: boolean = false;
   private dataListenerRegistered: boolean = false;
   private initializedSuccessfully: boolean = false;
   private sequence: number = 0;
   private primaryProcess: boolean = false;
+  private devicesRefreshQueue: Promise<void> = Promise.resolve();
 
   private dispatchRemoteUpdate: () => void = (): void => {
     void this.readLatest(true);
@@ -110,6 +114,19 @@ class ClipboardRepositoryImpl {
     void this.refreshDevices();
     this.notifyListeners();
   };
+
+  private dispatchSyncComplete: (result: Array<[string, number]>) => void =
+    (result: Array<[string, number]>): void => {
+      const resolve: (() => void) | undefined = this.syncResolve;
+      this.syncResolve = undefined;
+      if (this.syncTimer !== undefined) {
+        clearTimeout(this.syncTimer);
+        this.syncTimer = undefined;
+      }
+      if (resolve) {
+        resolve();
+      }
+    };
 
   public initialize(context: Context, primaryProcess: boolean = false): Promise<void> {
     if (this.readyPromise && this.context === context) {
@@ -200,8 +217,16 @@ class ClipboardRepositoryImpl {
         }
         return;
       }
+      if (!this.primaryProcess) {
+        await this.loadSharedCache();
+        if (this.sharedCache) {
+          this.devices = this.sharedCache.devices.slice();
+          this.lastError = '';
+          return;
+        }
+      }
       await this.refreshDevices();
-      this.syncRemoteDevices();
+      await this.syncRemoteDevices();
       this.lastError = '';
     } catch (error) {
       const err = error as BusinessError;
@@ -249,6 +274,16 @@ class ClipboardRepositoryImpl {
   public async getDeviceHistory(networkId: string): Promise<Array<ClipboardItem>> {
     try {
       await this.ensureReady();
+      if (!this.primaryProcess) {
+        await this.loadSharedCache();
+        const cached: CachedDeviceHistory | undefined = this.sharedCache?.deviceHistories.find(
+          (history: CachedDeviceHistory): boolean => history.networkId === networkId
+        );
+        if (cached && cached.items.length > 0) {
+          this.lastError = '';
+          return cached.items.slice();
+        }
+      }
       if (!this.kvStore) {
         if (!this.primaryProcess) {
           await this.loadSharedCache();
@@ -259,7 +294,7 @@ class ClipboardRepositoryImpl {
         }
         return [];
       }
-      this.kvStore.sync([networkId], distributedKVStore.SyncMode.PUSH_PULL);
+      await this.syncDevices([networkId], distributedKVStore.SyncMode.PUSH_PULL);
       let entries: Array<distributedKVStore.Entry> = await this.kvStore.getEntries(networkId, HISTORY_KEY_PREFIX);
       if (entries.length === 0) {
         await this.waitForSync(800);
@@ -270,7 +305,14 @@ class ClipboardRepositoryImpl {
       });
       const result: Array<ClipboardItem> = this.parseEntries(entries, true, device);
       if (this.primaryProcess) {
-        void this.refreshSharedCache(networkId, result);
+        if (result.length === 0) {
+          await this.loadSharedCache();
+        }
+        const cached: CachedDeviceHistory | undefined = this.sharedCache?.deviceHistories.find(
+          (history: CachedDeviceHistory): boolean => history.networkId === networkId
+        );
+        await this.refreshSharedCache(networkId, result);
+        return result.length > 0 ? result : (cached ? cached.items.slice() : result);
       } else if (result.length === 0) {
         await this.loadSharedCache();
         const cached: CachedDeviceHistory | undefined = this.sharedCache?.deviceHistories.find(
@@ -299,6 +341,15 @@ class ClipboardRepositoryImpl {
   public async getDevices(): Promise<Array<ClipboardDevice>> {
     try {
       await this.ensureReady();
+      if (!this.primaryProcess) {
+        await this.loadSharedCache();
+        if (this.sharedCache) {
+          this.devices = this.sharedCache.devices.slice();
+          if (this.devices.some((device: ClipboardDevice): boolean => !device.isLocal)) {
+            return this.devices.slice();
+          }
+        }
+      }
       await this.refreshDevices();
       if (!this.primaryProcess && this.devices.filter((device: ClipboardDevice): boolean => !device.isLocal).length === 0) {
         await this.loadSharedCache();
@@ -353,6 +404,7 @@ class ClipboardRepositoryImpl {
 
       if (!this.dataListenerRegistered) {
         this.kvStore.on('dataChange', distributedKVStore.SubscribeType.SUBSCRIBE_TYPE_ALL, this.dispatchDataChange);
+        this.kvStore.on('syncComplete', this.dispatchSyncComplete);
         this.dataListenerRegistered = true;
       }
       if (!this.pasteboardListenersRegistered) {
@@ -368,7 +420,7 @@ class ClipboardRepositoryImpl {
 
       await this.publishLocalMeta();
       await this.refreshDevices();
-      this.syncRemoteDevices();
+      await this.syncRemoteDevices();
       this.initializedSuccessfully = true;
       this.lastError = '';
       if (this.primaryProcess) {
@@ -398,6 +450,9 @@ class ClipboardRepositoryImpl {
 
   private async loadSharedCache(): Promise<void> {
     if (this.sharedCachePath.length === 0) {
+      return;
+    }
+    if (!this.primaryProcess && await this.loadDataProxyCache()) {
       return;
     }
     let loaded: boolean = false;
@@ -443,6 +498,24 @@ class ClipboardRepositoryImpl {
     }
   }
 
+  private async loadDataProxyCache(): Promise<boolean> {
+    try {
+      const proxy: dataShare.DataProxyHandle = await this.getSharedDataProxy();
+      const results: Array<dataShare.DataProxyGetResult> = await proxy.get(
+        [SHARED_CACHE_PROXY_URI],
+        { type: dataShare.DataProxyType.SHARED_CONFIG }
+      );
+      const proxyValue = results.length > 0 ? results[0].value : undefined;
+      if (typeof proxyValue === 'string' && proxyValue.length > 0) {
+        this.sharedCache = JSON.parse(proxyValue) as ClipboardCache;
+        return true;
+      }
+    } catch (error) {
+      console.info(`Shared clipboard data proxy read failed: ${JSON.stringify(error)}`);
+    }
+    return false;
+  }
+
   private async getSharedPreferences(): Promise<preferences.Preferences> {
     if (this.sharedPreferences) {
       return this.sharedPreferences;
@@ -468,14 +541,21 @@ class ClipboardRepositoryImpl {
     }
     let cacheStage: string = 'start';
     try {
+      if (!this.sharedCache) {
+        await this.loadSharedCache();
+      }
       cacheStage = 'remote sync';
       const remoteDevices: Array<ClipboardDevice> = this.devices.filter(
         (device: ClipboardDevice): boolean => !device.isLocal
       );
+      const previousRemoteDevices: Array<ClipboardDevice> = this.sharedCache?.devices.filter(
+        (device: ClipboardDevice): boolean => !device.isLocal
+      ) ?? [];
+      const preservePreviousRemoteCache: boolean = remoteDevices.length === 0 && previousRemoteDevices.length > 0;
       const remoteIds: Array<string> = remoteDevices.map((device: ClipboardDevice): string => device.networkId);
       if (remoteIds.length > 0) {
         try {
-          this.kvStore.sync(remoteIds, distributedKVStore.SyncMode.PUSH_PULL);
+          await this.syncDevices(remoteIds, distributedKVStore.SyncMode.PUSH_PULL);
         } catch (error) {
           console.info(`Shared clipboard history sync unavailable: ${JSON.stringify(error)}`);
         }
@@ -498,18 +578,26 @@ class ClipboardRepositoryImpl {
             await this.waitForSync(800);
             entries = await this.kvStore.getEntries(device.networkId, HISTORY_KEY_PREFIX);
           }
+          const parsedItems: Array<ClipboardItem> = this.parseEntries(entries, true, device);
+          const previousHistory: CachedDeviceHistory | undefined = this.sharedCache?.deviceHistories.find(
+            (history: CachedDeviceHistory): boolean => history.networkId === device.networkId
+          );
           deviceHistories.push({
             networkId: device.networkId,
-            items: this.parseEntries(entries, true, device)
+            items: parsedItems.length > 0 ? parsedItems : (previousHistory ? previousHistory.items.slice() : [])
           });
         } catch (error) {
           deviceHistories.push({ networkId: device.networkId, items: [] });
         }
       }
       const cache: ClipboardCache = {
-        devices: this.devices.slice(),
+        devices: preservePreviousRemoteCache && this.sharedCache ? this.sharedCache.devices.slice() : this.devices.slice(),
         localHistory: this.parseEntries(localEntries, false, this.localDevice),
-        deviceHistories: deviceHistories,
+        deviceHistories: preservePreviousRemoteCache && this.sharedCache
+          ? this.sharedCache.deviceHistories.map((history: CachedDeviceHistory): CachedDeviceHistory => {
+            return { networkId: history.networkId, items: history.items.slice() };
+          })
+          : deviceHistories,
         updatedAt: Date.now()
       };
       if (overrideNetworkId.length > 0 && overrideItems.length > 0) {
@@ -554,6 +642,52 @@ class ClipboardRepositoryImpl {
     } catch (error) {
       console.info(`Shared clipboard cache write failed at ${cacheStage}, path=${this.sharedCachePath}, error=${JSON.stringify(error)}`);
     }
+  }
+
+  private syncDevices(
+    networkIds: Array<string>,
+    mode: distributedKVStore.SyncMode
+  ): Promise<void> {
+    const uniqueNetworkIds: Array<string> = networkIds.filter(
+      (networkId: string, index: number): boolean => networkId.length > 0 && networkIds.indexOf(networkId) === index
+    );
+    if (uniqueNetworkIds.length === 0 || !this.kvStore) {
+      return Promise.resolve();
+    }
+    this.syncQueue = this.syncQueue.then(
+      (): Promise<void> => this.performSync(uniqueNetworkIds, mode),
+      (): Promise<void> => this.performSync(uniqueNetworkIds, mode)
+    );
+    return this.syncQueue;
+  }
+
+  private performSync(
+    networkIds: Array<string>,
+    mode: distributedKVStore.SyncMode
+  ): Promise<void> {
+    return new Promise<void>((resolve): void => {
+      if (!this.kvStore) {
+        resolve();
+        return;
+      }
+      this.syncResolve = resolve;
+      try {
+        this.kvStore.sync(networkIds, mode, 1000);
+      } catch (error) {
+        const err = error as BusinessError;
+        console.info(`Distributed clipboard sync unavailable. Code: ${err.code}, message: ${err.message}`);
+        this.syncResolve = undefined;
+        resolve();
+        return;
+      }
+      this.syncTimer = setTimeout((): void => {
+        if (this.syncResolve === resolve) {
+          this.syncResolve = undefined;
+          this.syncTimer = undefined;
+          resolve();
+        }
+      }, 5000);
+    });
   }
 
   private waitForSync(delayMs: number): Promise<void> {
@@ -604,7 +738,7 @@ class ClipboardRepositoryImpl {
       address: item.address
     };
     await this.kvStore.put(`${HISTORY_KEY_PREFIX}${item.id}`, JSON.stringify(stored));
-    this.syncRemoteDevices();
+      void this.syncRemoteDevices();
     if (this.primaryProcess) {
       void this.refreshSharedCache();
     }
@@ -623,28 +757,40 @@ class ClipboardRepositoryImpl {
     await this.kvStore.put(DEVICE_META_KEY, JSON.stringify(meta));
   }
 
-  private async refreshDevices(): Promise<void> {
+  private refreshDevices(): Promise<void> {
+    this.devicesRefreshQueue = this.devicesRefreshQueue.then(
+      (): Promise<void> => this.refreshDevicesNow(),
+      (): Promise<void> => this.refreshDevicesNow()
+    );
+    return this.devicesRefreshQueue;
+  }
+
+  private async refreshDevicesNow(): Promise<void> {
     if (!this.deviceManager || !this.localDevice) {
       return;
     }
     const infos: Array<distributedDeviceManager.DeviceBasicInfo> = this.deviceManager.getAvailableDeviceListSync();
     const result: Array<ClipboardDevice> = [this.localDevice];
+    const knownDevices: Array<ClipboardDevice> = this.devices.slice();
     const candidateNetworkIds: Array<string> = infos
       .map((info: distributedDeviceManager.DeviceBasicInfo): string => info.networkId || '')
       .filter((networkId: string): boolean => networkId.length > 0 && networkId !== this.localDevice?.networkId);
     if (this.kvStore && candidateNetworkIds.length > 0) {
       try {
-        this.kvStore.sync(candidateNetworkIds, distributedKVStore.SyncMode.PUSH_PULL);
+        await this.syncDevices(candidateNetworkIds, distributedKVStore.SyncMode.PUSH_PULL);
       } catch (error) {
-        console.info(`Remote app handshake sync unavailable: ${JSON.stringify(error)}`);
+        const err = error as BusinessError;
+        console.info(`Remote app handshake sync unavailable. Code: ${err.code}, message: ${err.message}`);
       }
-      await this.waitForSync(500);
     }
     for (const info of infos) {
       const networkId: string | undefined = info.networkId;
       if (!networkId || networkId === this.localDevice.networkId) {
         continue;
       }
+      const knownDevice: ClipboardDevice | undefined = knownDevices.find(
+        (device: ClipboardDevice): boolean => device.networkId === networkId && !device.isLocal
+      );
       let address: string = 'IP未上报 · 系统分布式网络';
       let remoteMeta: StoredDeviceMeta | undefined = undefined;
       if (this.kvStore) {
@@ -659,12 +805,21 @@ class ClipboardRepositoryImpl {
               address = remoteMeta.address;
             }
           } else {
+            if (knownDevice) {
+              result.push(knownDevice);
+            }
             continue;
           }
         } catch (error) {
+          if (knownDevice) {
+            result.push(knownDevice);
+          }
           continue;
         }
       } else {
+        if (knownDevice) {
+          result.push(knownDevice);
+        }
         continue;
       }
       result.push({
@@ -678,7 +833,7 @@ class ClipboardRepositoryImpl {
     this.devices = result;
   }
 
-  private syncRemoteDevices(): void {
+  private async syncRemoteDevices(): Promise<void> {
     if (!this.kvStore || !this.localDevice) {
       return;
     }
@@ -689,7 +844,7 @@ class ClipboardRepositoryImpl {
       return;
     }
     try {
-      this.kvStore.sync(networkIds, distributedKVStore.SyncMode.PUSH_PULL);
+      await this.syncDevices(networkIds, distributedKVStore.SyncMode.PUSH_PULL);
     } catch (error) {
       const err = error as BusinessError;
       this.lastError = this.formatDistributedError(err);
