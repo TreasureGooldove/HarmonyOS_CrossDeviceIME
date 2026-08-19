@@ -73,6 +73,28 @@
           ],
           "when": "inuse"
         }
+      },
+      {
+        "name": "ohos.permission.DISTRIBUTED_DATASYNC",
+        "reason": "$string:distributed_datasync_reason",
+        "usedScene": {
+          "abilities": [
+            "EntryAbility",
+            "InputMethodService"
+          ],
+          "when": "inuse"
+        }
+      },
+      {
+        "name": "ohos.permission.GET_NETWORK_INFO",
+        "reason": "$string:get_network_info_reason",
+        "usedScene": {
+          "abilities": [
+            "EntryAbility",
+            "InputMethodService"
+          ],
+          "when": "inuse"
+        }
       }
     ]
   }

@@ -27,6 +27,14 @@
     {
       "name": "read_pasteboard_reason",
       "value": "用于在输入法中读取用户主动选择的系统及跨设备剪贴板文本"
+    },
+    {
+      "name": "distributed_datasync_reason",
+      "value": "同步当前应用采集的剪贴板历史，并按设备查看"
+    },
+    {
+      "name": "get_network_info_reason",
+      "value": "显示设备可用的局域网IP地址"
     }
   ]
 }

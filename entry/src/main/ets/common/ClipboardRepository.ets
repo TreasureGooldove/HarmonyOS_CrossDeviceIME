@@ -1,4 +1,18 @@
+import { Context } from '@kit.AbilityKit';
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
+import { dataShare, distributedKVStore, preferences } from '@kit.ArkData';
+import { fileIo } from '@kit.CoreFileKit';
+import { distributedDeviceManager } from '@kit.DistributedServiceKit';
+import { connection } from '@kit.NetworkKit';
+
+const BUNDLE_NAME: string = 'com.example.crossdeviceime';
+const STORE_ID: string = 'cross_device_clipboard';
+const HISTORY_KEY_PREFIX: string = 'clipboard_';
+const DEVICE_META_KEY: string = 'device_meta';
+const SHARED_CACHE_FILE_NAME: string = 'cross_device_clipboard_cache.json';
+const SHARED_CACHE_PREFERENCES_NAME: string = 'cross_device_clipboard_cache';
+const SHARED_CACHE_PREFERENCES_KEY: string = 'cache';
+const SHARED_CACHE_PROXY_URI: string = 'datashareproxy://com.example.crossdeviceime/cross_device_clipboard_cache';
 
 export interface ClipboardItem {
   id: string;
@@ -6,47 +20,117 @@ export interface ClipboardItem {
   source: string;
   remote: boolean;
   timestamp: number;
+  deviceId: string;
+  deviceName: string;
+  address: string;
 }
 
-type RemoteUpdateListener = () => void;
+export interface ClipboardDevice {
+  networkId: string;
+  deviceName: string;
+  deviceType: string;
+  address: string;
+  isLocal: boolean;
+}
+
+interface StoredClipboardItem {
+  id: string;
+  text: string;
+  timestamp: number;
+  deviceId: string;
+  deviceName: string;
+  address: string;
+}
+
+interface StoredDeviceMeta {
+  bundleName: string;
+  deviceName: string;
+  address: string;
+  updatedAt: number;
+}
+
+interface CachedDeviceHistory {
+  networkId: string;
+  items: Array<ClipboardItem>;
+}
+
+interface ClipboardCache {
+  devices: Array<ClipboardDevice>;
+  localHistory: Array<ClipboardItem>;
+  deviceHistories: Array<CachedDeviceHistory>;
+  updatedAt: number;
+}
+
+interface DeviceStateChangeEvent {
+  action: distributedDeviceManager.DeviceStateChange;
+  device: distributedDeviceManager.DeviceBasicInfo;
+}
+
+type ClipboardListener = () => void;
 
 class ClipboardRepositoryImpl {
   private systemPasteboard: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
-  private remoteListeners: Array<RemoteUpdateListener> = [];
+  private remoteListeners: Array<ClipboardListener> = [];
   private history: Array<ClipboardItem> = [];
+  private devices: Array<ClipboardDevice> = [];
   private lastError: string = '';
+  private context: Context | undefined;
+  private storageContext: Context | undefined;
+  private readyPromise: Promise<void> | undefined;
+  private deviceManager: distributedDeviceManager.DeviceManager | undefined;
+  private kvManager: distributedKVStore.KVManager | undefined;
+  private kvStore: distributedKVStore.DeviceKVStore | undefined;
+  private sharedCachePath: string = '';
+  private sharedCache: ClipboardCache | undefined;
+  private sharedPreferences: preferences.Preferences | undefined;
+  private sharedDataProxy: dataShare.DataProxyHandle | undefined;
+  private localDevice: ClipboardDevice | undefined;
+  private pasteboardListenersRegistered: boolean = false;
+  private dataListenerRegistered: boolean = false;
+  private initializedSuccessfully: boolean = false;
+  private sequence: number = 0;
+  private primaryProcess: boolean = false;
 
-  private dispatchRemoteUpdate: RemoteUpdateListener = (): void => {
-    this.remoteListeners.forEach((listener: RemoteUpdateListener): void => {
-      listener();
-    });
+  private dispatchRemoteUpdate: () => void = (): void => {
+    void this.readLatest(true);
+    this.notifyListeners();
   };
 
-  public subscribeRemoteUpdates(listener: RemoteUpdateListener): void {
-    if (this.remoteListeners.length === 0) {
-      try {
-        this.systemPasteboard.onRemoteUpdate(this.dispatchRemoteUpdate);
-      } catch (error) {
-        const err = error as BusinessError;
-        this.lastError = `跨设备监听不可用：${err.message}`;
-      }
+  private dispatchPasteboardUpdate: () => void = (): void => {
+    void this.captureLocalPasteboard();
+  };
+
+  private dispatchDataChange: (notification: distributedKVStore.ChangeNotification) => void =
+    (_notification: distributedKVStore.ChangeNotification): void => {
+      void this.refreshDevices();
+      this.notifyListeners();
+    };
+
+  private dispatchDeviceStateChange: (event: DeviceStateChangeEvent) => void = (_event): void => {
+    void this.refreshDevices();
+    this.notifyListeners();
+  };
+
+  public initialize(context: Context, primaryProcess: boolean = false): Promise<void> {
+    if (this.readyPromise && this.context === context) {
+      return this.readyPromise;
     }
+    this.context = context;
+    this.primaryProcess = primaryProcess;
+    this.readyPromise = this.prepare(context);
+    return this.readyPromise;
+  }
+
+  public subscribeRemoteUpdates(listener: ClipboardListener): void {
     if (this.remoteListeners.indexOf(listener) === -1) {
       this.remoteListeners.push(listener);
     }
   }
 
-  public unsubscribeRemoteUpdates(listener: RemoteUpdateListener): void {
+  public unsubscribeRemoteUpdates(listener: ClipboardListener): void {
     const index: number = this.remoteListeners.indexOf(listener);
     if (index >= 0) {
       this.remoteListeners.splice(index, 1);
-    }
-    if (this.remoteListeners.length === 0) {
-      try {
-        this.systemPasteboard.offRemoteUpdate(this.dispatchRemoteUpdate);
-      } catch (error) {
-        console.info(`Cross-device clipboard listener cleanup skipped: ${JSON.stringify(error)}`);
-      }
     }
   }
 
@@ -60,15 +144,20 @@ class ClipboardRepositoryImpl {
         this.lastError = '剪贴板中没有可插入的文本';
         return undefined;
       }
-      this.lastError = '';
+      const now: number = Date.now();
+      const device: ClipboardDevice | undefined = this.localDevice;
       const item: ClipboardItem = {
-        id: `${Date.now()}-${remote ? 'remote' : 'local'}`,
+        id: `${now}-${remote ? 'remote' : 'local'}`,
         text: text,
-        source: remote ? '其他设备 · 系统跨设备剪贴板' : '当前设备 · 系统剪贴板',
+        source: remote ? '系统跨设备剪贴板 · 当前内容' : '当前设备 · 系统剪贴板',
         remote: remote,
-        timestamp: Date.now()
+        timestamp: now,
+        deviceId: remote ? '' : (device ? device.networkId : ''),
+        deviceName: remote ? '其他设备' : (device ? device.deviceName : '当前设备'),
+        address: device ? device.address : ''
       };
       this.remember(item);
+      this.lastError = '';
       return item;
     } catch (error) {
       const err = error as BusinessError;
@@ -86,19 +175,13 @@ class ClipboardRepositoryImpl {
       return false;
     }
     try {
+      await this.ensureReady();
       const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
       const property: pasteboard.PasteDataProperty = data.getProperty();
       property.shareOption = pasteboard.ShareOption.LOCALDEVICE;
       data.setProperty(property);
       await this.systemPasteboard.setData(data);
       this.lastError = '';
-      this.remember({
-        id: `${Date.now()}-local`,
-        text: text,
-        source: '当前设备 · 已写入跨设备剪贴板',
-        remote: false,
-        timestamp: Date.now()
-      });
       return true;
     } catch (error) {
       const err = error as BusinessError;
@@ -108,25 +191,609 @@ class ClipboardRepositoryImpl {
     }
   }
 
+  public async refresh(): Promise<void> {
+    try {
+      await this.ensureReady();
+      if (!this.initializedSuccessfully) {
+        if (this.lastError.length === 0) {
+          this.lastError = '分布式剪贴板尚未完成授权或初始化';
+        }
+        return;
+      }
+      await this.refreshDevices();
+      this.syncRemoteDevices();
+      this.lastError = '';
+    } catch (error) {
+      const err = error as BusinessError;
+      this.lastError = this.formatDistributedError(err);
+      console.error(`Failed to refresh distributed clipboard. Code: ${err.code}, message: ${err.message}`);
+    }
+  }
+
   public getHistory(): Array<ClipboardItem> {
     return this.history.slice();
+  }
+
+  public async getLocalHistory(): Promise<Array<ClipboardItem>> {
+    try {
+      await this.ensureReady();
+      const local: ClipboardDevice | undefined = this.localDevice;
+      if (!local || !this.kvStore) {
+        if (!this.primaryProcess) {
+          await this.loadSharedCache();
+          return this.sharedCache ? this.sharedCache.localHistory.slice() : this.history.slice();
+        }
+        return this.history.slice();
+      }
+      const entries: Array<distributedKVStore.Entry> = await this.kvStore.getEntries(local.networkId, HISTORY_KEY_PREFIX);
+      const result: Array<ClipboardItem> = this.parseEntries(entries, false, local);
+      if (this.primaryProcess) {
+        void this.refreshSharedCache();
+      } else if (result.length === 0) {
+        await this.loadSharedCache();
+        return this.sharedCache ? this.sharedCache.localHistory.slice() : result;
+      }
+      return result;
+    } catch (error) {
+      const err = error as BusinessError;
+      this.lastError = this.formatDistributedError(err);
+      if (!this.primaryProcess) {
+        await this.loadSharedCache();
+        this.lastError = '';
+        return this.sharedCache ? this.sharedCache.localHistory.slice() : this.history.slice();
+      }
+      return this.history.slice();
+    }
+  }
+
+  public async getDeviceHistory(networkId: string): Promise<Array<ClipboardItem>> {
+    try {
+      await this.ensureReady();
+      if (!this.kvStore) {
+        if (!this.primaryProcess) {
+          await this.loadSharedCache();
+          const cached: CachedDeviceHistory | undefined = this.sharedCache?.deviceHistories.find(
+            (history: CachedDeviceHistory): boolean => history.networkId === networkId
+          );
+          return cached ? cached.items.slice() : [];
+        }
+        return [];
+      }
+      this.kvStore.sync([networkId], distributedKVStore.SyncMode.PUSH_PULL);
+      let entries: Array<distributedKVStore.Entry> = await this.kvStore.getEntries(networkId, HISTORY_KEY_PREFIX);
+      if (entries.length === 0) {
+        await this.waitForSync(800);
+        entries = await this.kvStore.getEntries(networkId, HISTORY_KEY_PREFIX);
+      }
+      const device: ClipboardDevice | undefined = this.devices.find((item: ClipboardDevice): boolean => {
+        return item.networkId === networkId;
+      });
+      const result: Array<ClipboardItem> = this.parseEntries(entries, true, device);
+      if (this.primaryProcess) {
+        void this.refreshSharedCache(networkId, result);
+      } else if (result.length === 0) {
+        await this.loadSharedCache();
+        const cached: CachedDeviceHistory | undefined = this.sharedCache?.deviceHistories.find(
+          (history: CachedDeviceHistory): boolean => history.networkId === networkId
+        );
+        return cached ? cached.items.slice() : result;
+      }
+      return result;
+    } catch (error) {
+      const err = error as BusinessError;
+      this.lastError = this.formatDistributedError(err);
+      if (!this.primaryProcess) {
+        await this.loadSharedCache();
+        const cached: CachedDeviceHistory | undefined = this.sharedCache?.deviceHistories.find(
+          (history: CachedDeviceHistory): boolean => history.networkId === networkId
+        );
+        if (cached) {
+          this.lastError = '';
+          return cached.items.slice();
+        }
+      }
+      return [];
+    }
+  }
+
+  public async getDevices(): Promise<Array<ClipboardDevice>> {
+    try {
+      await this.ensureReady();
+      await this.refreshDevices();
+      if (!this.primaryProcess && this.devices.filter((device: ClipboardDevice): boolean => !device.isLocal).length === 0) {
+        await this.loadSharedCache();
+        if (this.sharedCache) {
+          this.devices = this.sharedCache.devices.slice();
+        }
+      }
+    } catch (error) {
+      const err = error as BusinessError;
+      this.lastError = this.formatDistributedError(err);
+    }
+    return this.devices.slice();
+  }
+
+  public getLocalDevice(): ClipboardDevice | undefined {
+    return this.localDevice;
   }
 
   public getLastError(): string {
     return this.lastError;
   }
 
+  private async prepare(context: Context): Promise<void> {
+    try {
+      this.storageContext = context.getApplicationContext();
+      this.sharedCachePath = `${this.storageContext.filesDir}/${SHARED_CACHE_FILE_NAME}`;
+      this.deviceManager = distributedDeviceManager.createDeviceManager(BUNDLE_NAME);
+      const localNetworkId: string = this.deviceManager.getLocalDeviceNetworkId();
+      const localName: string = this.deviceManager.getLocalDeviceName();
+      const localType: number = this.deviceManager.getLocalDeviceType();
+      const localAddress: string = this.getLocalAddress();
+      this.localDevice = {
+        networkId: localNetworkId,
+        deviceName: localName || '当前设备',
+        deviceType: `${localType}`,
+        address: localAddress,
+        isLocal: true
+      };
+
+      this.kvManager = distributedKVStore.createKVManager({
+        bundleName: BUNDLE_NAME,
+        context: context
+      });
+      this.kvStore = await this.kvManager.getKVStore<distributedKVStore.DeviceKVStore>(STORE_ID, {
+        createIfMissing: true,
+        encrypt: true,
+        backup: false,
+        autoSync: false,
+        kvStoreType: distributedKVStore.KVStoreType.DEVICE_COLLABORATION,
+        securityLevel: distributedKVStore.SecurityLevel.S2
+      });
+
+      if (!this.dataListenerRegistered) {
+        this.kvStore.on('dataChange', distributedKVStore.SubscribeType.SUBSCRIBE_TYPE_ALL, this.dispatchDataChange);
+        this.dataListenerRegistered = true;
+      }
+      if (!this.pasteboardListenersRegistered) {
+        this.systemPasteboard.on('update', this.dispatchPasteboardUpdate);
+        this.systemPasteboard.onRemoteUpdate(this.dispatchRemoteUpdate);
+        this.pasteboardListenersRegistered = true;
+      }
+      try {
+        this.deviceManager.on('deviceStateChange', this.dispatchDeviceStateChange);
+      } catch (error) {
+        console.info(`Device state listener unavailable: ${JSON.stringify(error)}`);
+      }
+
+      await this.publishLocalMeta();
+      await this.refreshDevices();
+      this.syncRemoteDevices();
+      this.initializedSuccessfully = true;
+      this.lastError = '';
+      if (this.primaryProcess) {
+        await this.refreshSharedCache();
+      } else {
+        await this.loadSharedCache();
+      }
+      console.info(`CrossDeviceIME distributed clipboard ready, devices=${this.devices.length}`);
+      this.notifyListeners();
+    } catch (error) {
+      this.initializedSuccessfully = false;
+      const err = error as BusinessError;
+      this.lastError = this.formatDistributedError(err);
+      console.error(`Failed to initialize distributed clipboard. Code: ${err.code}, message: ${err.message}`);
+    }
+  }
+
+  private async ensureReady(): Promise<void> {
+    if (this.readyPromise) {
+      await this.readyPromise;
+    }
+    if (!this.initializedSuccessfully && this.context) {
+      this.readyPromise = this.prepare(this.context);
+      await this.readyPromise;
+    }
+  }
+
+  private async loadSharedCache(): Promise<void> {
+    if (this.sharedCachePath.length === 0) {
+      return;
+    }
+    let loaded: boolean = false;
+    try {
+      if (fileIo.accessSync(this.sharedCachePath)) {
+        const value: string = fileIo.readTextSync(this.sharedCachePath);
+        if (value.length > 0) {
+          this.sharedCache = JSON.parse(value) as ClipboardCache;
+          loaded = true;
+        }
+      }
+    } catch (error) {
+      console.info(`Shared clipboard cache read failed: ${JSON.stringify(error)}`);
+    }
+    if (loaded || !this.storageContext) {
+      return;
+    }
+    try {
+      const proxy: dataShare.DataProxyHandle = await this.getSharedDataProxy();
+      const results: Array<dataShare.DataProxyGetResult> = await proxy.get(
+        [SHARED_CACHE_PROXY_URI],
+        { type: dataShare.DataProxyType.SHARED_CONFIG }
+      );
+      const proxyValue = results.length > 0 ? results[0].value : undefined;
+      if (typeof proxyValue === 'string' && proxyValue.length > 0) {
+        this.sharedCache = JSON.parse(proxyValue) as ClipboardCache;
+        loaded = true;
+      }
+    } catch (error) {
+      console.info(`Shared clipboard data proxy read failed: ${JSON.stringify(error)}`);
+    }
+    if (loaded) {
+      return;
+    }
+    try {
+      const preferencesStore: preferences.Preferences = await this.getSharedPreferences();
+      const value = await preferencesStore.get(SHARED_CACHE_PREFERENCES_KEY, '');
+      if (typeof value === 'string' && value.length > 0) {
+        this.sharedCache = JSON.parse(value) as ClipboardCache;
+      }
+    } catch (error) {
+      console.info(`Shared clipboard preferences read failed: ${JSON.stringify(error)}`);
+    }
+  }
+
+  private async getSharedPreferences(): Promise<preferences.Preferences> {
+    if (this.sharedPreferences) {
+      return this.sharedPreferences;
+    }
+    if (!this.storageContext) {
+      throw new Error('Shared storage context is unavailable');
+    }
+    this.sharedPreferences = await preferences.getPreferences(this.storageContext, SHARED_CACHE_PREFERENCES_NAME);
+    return this.sharedPreferences;
+  }
+
+  private async getSharedDataProxy(): Promise<dataShare.DataProxyHandle> {
+    if (this.sharedDataProxy) {
+      return this.sharedDataProxy;
+    }
+    this.sharedDataProxy = await dataShare.createDataProxyHandle();
+    return this.sharedDataProxy;
+  }
+
+  private async refreshSharedCache(overrideNetworkId: string = '', overrideItems: Array<ClipboardItem> = []): Promise<void> {
+    if (!this.primaryProcess || this.sharedCachePath.length === 0 || !this.kvStore || !this.localDevice) {
+      return;
+    }
+    let cacheStage: string = 'start';
+    try {
+      cacheStage = 'remote sync';
+      const remoteDevices: Array<ClipboardDevice> = this.devices.filter(
+        (device: ClipboardDevice): boolean => !device.isLocal
+      );
+      const remoteIds: Array<string> = remoteDevices.map((device: ClipboardDevice): string => device.networkId);
+      if (remoteIds.length > 0) {
+        try {
+          this.kvStore.sync(remoteIds, distributedKVStore.SyncMode.PUSH_PULL);
+        } catch (error) {
+          console.info(`Shared clipboard history sync unavailable: ${JSON.stringify(error)}`);
+        }
+        await this.waitForSync(500);
+      }
+      cacheStage = 'local history';
+      const localEntries: Array<distributedKVStore.Entry> = await this.kvStore.getEntries(
+        this.localDevice.networkId,
+        HISTORY_KEY_PREFIX
+      );
+      const deviceHistories: Array<CachedDeviceHistory> = [];
+      cacheStage = 'remote history';
+      for (const device of remoteDevices) {
+        try {
+          let entries: Array<distributedKVStore.Entry> = await this.kvStore.getEntries(
+            device.networkId,
+            HISTORY_KEY_PREFIX
+          );
+          if (entries.length === 0) {
+            await this.waitForSync(800);
+            entries = await this.kvStore.getEntries(device.networkId, HISTORY_KEY_PREFIX);
+          }
+          deviceHistories.push({
+            networkId: device.networkId,
+            items: this.parseEntries(entries, true, device)
+          });
+        } catch (error) {
+          deviceHistories.push({ networkId: device.networkId, items: [] });
+        }
+      }
+      const cache: ClipboardCache = {
+        devices: this.devices.slice(),
+        localHistory: this.parseEntries(localEntries, false, this.localDevice),
+        deviceHistories: deviceHistories,
+        updatedAt: Date.now()
+      };
+      if (overrideNetworkId.length > 0 && overrideItems.length > 0) {
+        const overrideHistory: CachedDeviceHistory | undefined = cache.deviceHistories.find(
+          (history: CachedDeviceHistory): boolean => history.networkId === overrideNetworkId
+        );
+        if (overrideHistory) {
+          overrideHistory.items = overrideItems.slice();
+        }
+      }
+      this.sharedCache = cache;
+      cacheStage = 'file open';
+      const serializedCache: string = JSON.stringify(cache);
+      try {
+        const file = fileIo.openSync(
+          this.sharedCachePath,
+          fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC
+        );
+        cacheStage = 'file write';
+        fileIo.writeSync(file.fd, serializedCache);
+        cacheStage = 'file close';
+        fileIo.closeSync(file);
+      } catch (error) {
+        console.info(`Shared clipboard cache file write failed at ${cacheStage}, error=${JSON.stringify(error)}`);
+      }
+      try {
+        const preferencesStore: preferences.Preferences = await this.getSharedPreferences();
+        await preferencesStore.put(SHARED_CACHE_PREFERENCES_KEY, serializedCache);
+        await preferencesStore.flush();
+      } catch (error) {
+        console.info(`Shared clipboard preferences write failed: ${JSON.stringify(error)}`);
+      }
+      try {
+        const proxy: dataShare.DataProxyHandle = await this.getSharedDataProxy();
+        await proxy.publish(
+          [{ uri: SHARED_CACHE_PROXY_URI, value: serializedCache }],
+          { type: dataShare.DataProxyType.SHARED_CONFIG }
+        );
+      } catch (error) {
+        console.info(`Shared clipboard data proxy write failed: ${JSON.stringify(error)}`);
+      }
+    } catch (error) {
+      console.info(`Shared clipboard cache write failed at ${cacheStage}, path=${this.sharedCachePath}, error=${JSON.stringify(error)}`);
+    }
+  }
+
+  private waitForSync(delayMs: number): Promise<void> {
+    return new Promise<void>((resolve): void => {
+      setTimeout((): void => resolve(), delayMs);
+    });
+  }
+
+  private async captureLocalPasteboard(): Promise<void> {
+    try {
+      if (this.systemPasteboard.isRemoteData()) {
+        return;
+      }
+    } catch (error) {
+      console.info(`Could not determine pasteboard source: ${JSON.stringify(error)}`);
+    }
+    const item: ClipboardItem | undefined = await this.readLatest(false);
+    if (item) {
+      await this.saveLocalClipboard(item.text, '当前设备 · 系统剪贴板');
+      this.notifyListeners();
+    }
+  }
+
+  private async saveLocalClipboard(text: string, source: string): Promise<void> {
+    await this.ensureReady();
+    const device: ClipboardDevice | undefined = this.localDevice;
+    if (!device || !this.kvStore) {
+      return;
+    }
+    const now: number = Date.now();
+    const item: ClipboardItem = {
+      id: `${now}-${this.sequence++}`,
+      text: text,
+      source: source,
+      remote: false,
+      timestamp: now,
+      deviceId: device.networkId,
+      deviceName: device.deviceName,
+      address: device.address
+    };
+    this.remember(item);
+    const stored: StoredClipboardItem = {
+      id: item.id,
+      text: item.text,
+      timestamp: item.timestamp,
+      deviceId: item.deviceId,
+      deviceName: item.deviceName,
+      address: item.address
+    };
+    await this.kvStore.put(`${HISTORY_KEY_PREFIX}${item.id}`, JSON.stringify(stored));
+    this.syncRemoteDevices();
+    if (this.primaryProcess) {
+      void this.refreshSharedCache();
+    }
+  }
+
+  private async publishLocalMeta(): Promise<void> {
+    if (!this.kvStore || !this.localDevice) {
+      return;
+    }
+    const meta: StoredDeviceMeta = {
+      bundleName: BUNDLE_NAME,
+      deviceName: this.localDevice.deviceName,
+      address: this.localDevice.address,
+      updatedAt: Date.now()
+    };
+    await this.kvStore.put(DEVICE_META_KEY, JSON.stringify(meta));
+  }
+
+  private async refreshDevices(): Promise<void> {
+    if (!this.deviceManager || !this.localDevice) {
+      return;
+    }
+    const infos: Array<distributedDeviceManager.DeviceBasicInfo> = this.deviceManager.getAvailableDeviceListSync();
+    const result: Array<ClipboardDevice> = [this.localDevice];
+    const candidateNetworkIds: Array<string> = infos
+      .map((info: distributedDeviceManager.DeviceBasicInfo): string => info.networkId || '')
+      .filter((networkId: string): boolean => networkId.length > 0 && networkId !== this.localDevice?.networkId);
+    if (this.kvStore && candidateNetworkIds.length > 0) {
+      try {
+        this.kvStore.sync(candidateNetworkIds, distributedKVStore.SyncMode.PUSH_PULL);
+      } catch (error) {
+        console.info(`Remote app handshake sync unavailable: ${JSON.stringify(error)}`);
+      }
+      await this.waitForSync(500);
+    }
+    for (const info of infos) {
+      const networkId: string | undefined = info.networkId;
+      if (!networkId || networkId === this.localDevice.networkId) {
+        continue;
+      }
+      let address: string = 'IP未上报 · 系统分布式网络';
+      let remoteMeta: StoredDeviceMeta | undefined = undefined;
+      if (this.kvStore) {
+        try {
+          const value: boolean | string | number | Uint8Array = await this.getRemoteValue(networkId, DEVICE_META_KEY);
+          if (typeof value === 'string') {
+            remoteMeta = JSON.parse(value) as StoredDeviceMeta;
+            if (remoteMeta.bundleName && remoteMeta.bundleName !== BUNDLE_NAME) {
+              continue;
+            }
+            if (remoteMeta.address && remoteMeta.address.length > 0) {
+              address = remoteMeta.address;
+            }
+          } else {
+            continue;
+          }
+        } catch (error) {
+          continue;
+        }
+      } else {
+        continue;
+      }
+      result.push({
+        networkId: networkId,
+        deviceName: info.deviceName || remoteMeta?.deviceName || '未命名设备',
+        deviceType: info.deviceType,
+        address: address,
+        isLocal: false
+      });
+    }
+    this.devices = result;
+  }
+
+  private syncRemoteDevices(): void {
+    if (!this.kvStore || !this.localDevice) {
+      return;
+    }
+    const networkIds: Array<string> = this.devices
+      .filter((device: ClipboardDevice): boolean => !device.isLocal)
+      .map((device: ClipboardDevice): string => device.networkId);
+    if (networkIds.length === 0) {
+      return;
+    }
+    try {
+      this.kvStore.sync(networkIds, distributedKVStore.SyncMode.PUSH_PULL);
+    } catch (error) {
+      const err = error as BusinessError;
+      this.lastError = this.formatDistributedError(err);
+      console.error(`Failed to sync distributed clipboard. Code: ${err.code}, message: ${err.message}`);
+    }
+  }
+
+  private getRemoteValue(deviceId: string, key: string): Promise<boolean | string | number | Uint8Array> {
+    if (!this.kvStore) {
+      return Promise.resolve('');
+    }
+    return new Promise<boolean | string | number | Uint8Array>((resolve, reject): void => {
+      this.kvStore?.get(deviceId, key, (error: BusinessError, value: boolean | string | number | Uint8Array): void => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve(value);
+      });
+    });
+  }
+
+  private parseEntries(
+    entries: Array<distributedKVStore.Entry>,
+    remote: boolean,
+    device: ClipboardDevice | undefined
+  ): Array<ClipboardItem> {
+    const result: Array<ClipboardItem> = [];
+    entries.forEach((entry: distributedKVStore.Entry): void => {
+      if (typeof entry.value.value !== 'string') {
+        return;
+      }
+      try {
+        const stored: StoredClipboardItem = JSON.parse(entry.value.value) as StoredClipboardItem;
+        result.push({
+          id: stored.id || entry.key,
+          text: stored.text,
+          source: remote ? `${stored.deviceName || (device ? device.deviceName : '其他设备')} · 剪贴板历史` : '当前设备 · 剪贴板历史',
+          remote: remote,
+          timestamp: stored.timestamp,
+          deviceId: stored.deviceId || (device ? device.networkId : ''),
+          deviceName: stored.deviceName || (device ? device.deviceName : '其他设备'),
+          address: stored.address || (device ? device.address : '')
+        });
+      } catch (error) {
+        console.info(`Ignore malformed clipboard entry: ${entry.key}`);
+      }
+    });
+    result.sort((left: ClipboardItem, right: ClipboardItem): number => right.timestamp - left.timestamp);
+    const deduplicated: Array<ClipboardItem> = [];
+    result.forEach((item: ClipboardItem): void => {
+      const duplicate: ClipboardItem | undefined = deduplicated.find((oldItem: ClipboardItem): boolean => {
+        return oldItem.text === item.text
+          && oldItem.deviceId === item.deviceId
+          && Math.abs(oldItem.timestamp - item.timestamp) <= 2000;
+      });
+      if (!duplicate) {
+        deduplicated.push(item);
+      }
+    });
+    return deduplicated;
+  }
+
+  private getLocalAddress(): string {
+    try {
+      const netHandle: connection.NetHandle = connection.getDefaultNetSync();
+      const properties: connection.ConnectionProperties = connection.getConnectionPropertiesSync(netHandle);
+      const ipv4: connection.LinkAddress | undefined = properties.linkAddresses.find((item: connection.LinkAddress): boolean => {
+        return item.address.family === 1 && item.address.address !== '127.0.0.1';
+      });
+      return ipv4 ? ipv4.address.address : 'IP未上报 · 系统分布式网络';
+    } catch (error) {
+      console.info(`Local IP unavailable: ${JSON.stringify(error)}`);
+      return 'IP未上报 · 系统分布式网络';
+    }
+  }
+
   private remember(item: ClipboardItem): void {
     const existingIndex: number = this.history.findIndex((oldItem: ClipboardItem): boolean => {
-      return oldItem.text === item.text && oldItem.remote === item.remote;
+      return oldItem.text === item.text && oldItem.deviceId === item.deviceId;
     });
     if (existingIndex >= 0) {
       this.history.splice(existingIndex, 1);
     }
     this.history.unshift(item);
-    if (this.history.length > 20) {
+    if (this.history.length > 50) {
       this.history.pop();
     }
+  }
+
+  private notifyListeners(): void {
+    this.remoteListeners.forEach((listener: ClipboardListener): void => {
+      listener();
+    });
+  }
+
+  private formatDistributedError(error: BusinessError): string {
+    if (error.code === 201) {
+      return '分布式访问被拒绝，请在系统设置中允许跨设备数据同步';
+    }
+    if (error.code === 15100004) {
+      return '当前设备还没有同步到该设备的剪贴板历史';
+    }
+    return `分布式剪贴板暂不可用：${error.message}`;
   }
 }
 
