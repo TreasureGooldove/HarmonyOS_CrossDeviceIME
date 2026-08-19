@@ -1,0 +1,32 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "module description"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "description"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "CrossDeviceIME 输入法"
+    },
+    {
+      "name": "input_method_desc",
+      "value": "支持标准输入和跨设备剪贴板"
+    },
+    {
+      "name": "english",
+      "value": "英文键盘"
+    },
+    {
+      "name": "chinese",
+      "value": "中文键盘"
+    },
+    {
+      "name": "read_pasteboard_reason",
+      "value": "用于在输入法中读取用户主动选择的系统及跨设备剪贴板文本"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+CrossDeviceIME/entry/build/
+CrossDeviceIME/.hvigor/
+CrossDeviceIME/oh_modules/
+CrossDeviceIME/entry/oh_modules/
+CrossDeviceIME/.idea/
+CrossDeviceIME/*.hap
+CrossDeviceIME/*.app
+CrossDeviceIME/*.hsp
+*.log
+.DS_Store
