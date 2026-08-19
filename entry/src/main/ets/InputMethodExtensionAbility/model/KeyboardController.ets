@@ -92,7 +92,9 @@ class KeyboardControllerImpl {
       this.panel = panel;
       const displayInfo: display.Display = display.getDefaultDisplaySync();
       const panelWidth: number = displayInfo.width;
-      const panelHeight: number = Math.max(320, Math.min(520, Math.floor(displayInfo.height * 0.42)));
+      // resize 的单位是 px；输入法实际可用区域通常小于整屏高度，按整屏 42% 会导致面板内容被裁切。
+      // 这里保留足够的系统键盘区域，同时让紧凑布局在手机密度下完整显示。
+      const panelHeight: number = Math.max(560, Math.min(800, Math.floor(displayInfo.height * 0.28)));
       await panel.resize(panelWidth, panelHeight);
       await panel.setUiContent('InputMethodExtensionAbility/pages/Keyboard');
     } catch (error) {

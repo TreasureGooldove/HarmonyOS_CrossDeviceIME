@@ -54,7 +54,7 @@ struct Keyboard {
   }
 
   build() {
-    Column({ space: 8 }) {
+    Column({ space: 4 }) {
       Row() {
         Text(this.isClipboardVisible ? '其他设备剪贴板' : 'CrossDeviceIME')
           .fontSize(14)
@@ -62,7 +62,7 @@ struct Keyboard {
           .fontColor('#E5E7EB')
           .layoutWeight(1)
         Button(this.isClipboardVisible ? '返回键盘' : '剪贴板')
-          .height(34)
+          .height(30)
           .fontSize(12)
           .backgroundColor('#2D3A53')
           .fontColor('#E5E7EB')
@@ -84,26 +84,26 @@ struct Keyboard {
     }
     .width('100%')
     .height('100%')
-    .padding({ left: 6, right: 6, top: 4, bottom: 8 })
+    .padding({ left: 6, right: 6, top: 3, bottom: 4 })
     .backgroundColor('#172033')
   }
 
   @Builder
   private buildKeyboardPanel() {
-    Text(this.statusText)
-      .fontSize(12)
-      .fontColor('#98A2B3')
-      .width('100%')
-      .padding({ left: 6, right: 6, bottom: 2 })
-
     ForEach(LETTER_ROWS, (row: Array<KeyItem>): void => {
-      Row({ space: 5 }) {
+      Row({ space: 4 }) {
         ForEach(row, (item: KeyItem): void => {
-          Button(item.action === 'text' && this.isShift ? item.label.toUpperCase() : item.label)
+          Button() {
+            Text(item.action === 'text' && this.isShift ? item.label.toUpperCase() : item.label)
+              .fontSize(item.action === 'text' ? 16 : 15)
+              .fontColor('#172033')
+              .fontWeight(FontWeight.Medium)
+              .textAlign(TextAlign.Center)
+              .width('100%')
+              .height('100%')
+          }
             .layoutWeight(1)
-            .height(48)
-            .fontSize(item.action === 'text' ? 18 : 16)
-            .fontColor('#172033')
+            .height(36)
             .backgroundColor(item.action === 'shift' && this.isShift ? '#A8C7FA' : '#F8FAFC')
             .borderRadius(10)
             .onClick((): void => {
@@ -114,30 +114,39 @@ struct Keyboard {
       .width('100%')
     }, (row: Array<KeyItem>): string => row[0].id)
 
-    Row({ space: 5 }) {
-      Button('123')
-        .width(60)
-        .height(46)
-        .fontSize(13)
+    Row({ space: 4 }) {
+      Button() {
+        Text('123')
+          .fontSize(13)
+          .fontColor('#E5E7EB')
+          .fontWeight(FontWeight.Medium)
+      }
+        .width(52)
+        .height(36)
         .backgroundColor('#2D3A53')
-        .fontColor('#E5E7EB')
         .borderRadius(10)
-      Button('空格')
+      Button() {
+        Text('空格')
+          .fontSize(13)
+          .fontColor('#172033')
+          .fontWeight(FontWeight.Medium)
+      }
         .layoutWeight(1)
-        .height(46)
-        .fontSize(14)
+        .height(36)
         .backgroundColor('#F8FAFC')
-        .fontColor('#172033')
         .borderRadius(10)
         .onClick((): void => {
           keyboardController.insertText(' ');
         })
-      Button('回车')
-        .width(72)
-        .height(46)
-        .fontSize(13)
+      Button() {
+        Text('回车')
+          .fontSize(13)
+          .fontColor('#172033')
+          .fontWeight(FontWeight.Medium)
+      }
+        .width(60)
+        .height(36)
         .backgroundColor('#A8C7FA')
-        .fontColor('#172033')
         .borderRadius(10)
         .onClick((): void => {
           keyboardController.insertText('\n');
