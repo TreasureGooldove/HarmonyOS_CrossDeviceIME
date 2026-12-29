@@ -498,8 +498,8 @@ class ClipboardRepositoryImpl {
     }
     let loaded: boolean = false;
     try {
-      if (fileIo.accessSync(this.sharedCachePath)) {
-        const value: string = fileIo.readTextSync(this.sharedCachePath);
+      if (await fileIo.access(this.sharedCachePath)) {
+        const value: string = await fileIo.readText(this.sharedCachePath);
         if (value.length > 0) {
           this.sharedCache = JSON.parse(value) as ClipboardCache;
           loaded = true;
